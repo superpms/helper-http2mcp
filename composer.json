@@ -1,0 +1,20 @@
+{
+    "name": "superpms/helper-http2mcp",
+    "license": "Apache-2.0",
+    "description": "pms helper http2mcp: Http2MCP envelope validation, MCP tool listing and request binding",
+    "autoload": {
+        "psr-4": {
+            "pms\\helper\\http2mcp\\": "src/pms/helper/http2mcp/"
+        }
+    },
+    "authors": [
+        {
+            "name": "Guest",
+            "email": "kid666@88.com"
+        }
+    ],
+    "require": {
+        "php": ">=8.2",
+        "superpms/helper-fetch": "^1.0.0"
+    }
+}
