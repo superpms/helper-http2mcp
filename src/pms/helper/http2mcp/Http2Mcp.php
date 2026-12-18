@@ -7,12 +7,13 @@ namespace pms\helper\http2mcp;
 use InvalidArgumentException;
 use JsonException;
 use pms\helper\fetch\Envelope;
-use pms\helper\fetch\RequestTemplate;
+use pms\helper\fetch\EnvelopeTemplate;
+use pms\helper\fetch\ParamRules;
 use stdClass;
 
 /**
- * Http2MCP 信封：站点信息、鉴权声明与接口列表，每个接口携带一份完整的请求信封。
- * 字段契约见 APM《Http2MCP 信封格式》。
+ * Http2MCP 信封：站点信息、鉴权声明与接口列表。每个接口以 input 声明参数，以请求信封模板描述请求，
+ * 模板中以 {input}、{input.参数} 引用参数。字段契约见 APM《Http2MCP 信封格式》。
  */
 final class Http2Mcp
 {
@@ -25,6 +26,12 @@ final class Http2Mcp
 
     /** @var array<string, stdClass> 接口名 => 接口声明 */
     private array $interfaces = [];
+
+    /** @var array<string, ParamRules> 接口名 => 参数规则 */
+    private array $inputs = [];
+
+    /** @var array<string, EnvelopeTemplate> 接口名 => 请求信封模板 */
+    private array $templates = [];
 
     private function __construct(private readonly stdClass $document)
     {
@@ -54,7 +61,7 @@ final class Http2Mcp
         $self = new self($document);
         foreach ($document->interfaces as $index => $interface) {
             $path = "interfaces[{$index}]";
-            $interface = self::fields($interface, $path, ['name', 'title', 'description', 'input', 'envelope']);
+            $interface = self::fields($interface, $path, ['name', 'title', 'description', 'input', 'template']);
             $name = $interface->name ?? null;
             if (!is_string($name) || !preg_match('/^[A-Za-z0-9_-]+$/D', $name)) {
                 throw new InvalidArgumentException("{$path}.name 只能包含字母、数字、下划线、短横线");
@@ -64,11 +71,11 @@ final class Http2Mcp
             }
             self::text($interface, 'title', $path, false);
             self::text($interface, 'description', $path, true);
-            self::checkInput($interface->input ?? null, "{$path}.input");
+            $self->inputs[$name] = ParamRules::fromArray($interface->input ?? null, "{$path}.input");
             try {
-                $self->checkEnvelope($interface);
+                $self->templates[$name] = $self->checkTemplate($interface->template ?? null, $self->inputs[$name]);
             } catch (InvalidArgumentException $e) {
-                throw new InvalidArgumentException("{$path}.envelope：{$e->getMessage()}", 0, $e);
+                throw new InvalidArgumentException("{$path}.template：{$e->getMessage()}", 0, $e);
             }
             $self->interfaces[$name] = $interface;
         }
@@ -102,14 +109,14 @@ final class Http2Mcp
         };
     }
 
-    /** 标准 MCP 工具清单。 */
+    /** 标准 MCP 工具清单，inputSchema 由参数规则转换。 */
     public function tools(): array
     {
-        return array_map(static fn(stdClass $interface): array => [
+        return array_map(fn(stdClass $interface): array => [
             'name' => $interface->name,
             ...(isset($interface->title) ? ['title' => $interface->title] : []),
             'description' => $interface->description,
-            'inputSchema' => $interface->input,
+            'inputSchema' => $this->inputs[$interface->name]->toJsonSchema(),
         ], array_values($this->interfaces));
     }
 
@@ -118,32 +125,18 @@ final class Http2Mcp
         return isset($this->interfaces[$name]);
     }
 
-    /** 绑定调用参数与凭据，返回可直接执行的请求信封。 */
+    /** 按参数规则校验调用参数，绑定模板后写入凭据，返回可直接执行的请求信封。 */
     public function request(string $name, stdClass $arguments, ?string $credential): Envelope
     {
-        $envelope = Envelope::fromJson(json_encode($this->interfaces[$name]->envelope, JSON_THROW_ON_ERROR));
-        $request = RequestTemplate::bind(
-            $envelope->request,
-            static fn(string $ref): mixed => self::resolve($ref, $arguments),
-            true,
+        $input = (object)$this->inputs[$name]->apply($arguments, 'input');
+        $envelope = $this->templates[$name]->bind(
+            static fn(array $segments): mixed => EnvelopeTemplate::valueAt($input, array_slice($segments, 1)),
         );
         $header = $this->credentialHeader();
-        if ($header !== null) {
-            $request['headers'][$header] = [$credential];
+        if ($header === null) {
+            return $envelope;
         }
-        return $envelope->with(['request' => $request]);
-    }
-
-    private static function resolve(string $ref, stdClass $arguments): mixed
-    {
-        $value = $arguments;
-        foreach (array_slice(explode('.', $ref), 1) as $segment) {
-            if (!$value instanceof stdClass || !property_exists($value, $segment)) {
-                return RequestTemplate::OMIT;
-            }
-            $value = $value->{$segment};
-        }
-        return $value;
+        return $envelope->with(['request' => ['headers' => [...$envelope->request['headers'], $header => [$credential]]]]);
     }
 
     private static function checkAuth(mixed $auth): void
@@ -175,70 +168,39 @@ final class Http2Mcp
         }
     }
 
-    private static function checkInput(mixed $input, string $path): void
+    /**
+     * 模板不写 params，占位符的根只能是 input，按参数规则检查位置；响应须为 buffer，result 只能为 complete、fail、unauthorized；
+     * 请求头不得声明凭据请求头。
+     */
+    private function checkTemplate(mixed $template, ParamRules $input): EnvelopeTemplate
     {
-        if (!$input instanceof stdClass || ($input->type ?? null) !== 'object') {
-            throw new InvalidArgumentException("{$path} 须为 type 是 object 的 JSON Schema");
+        if (!$template instanceof stdClass) {
+            throw new InvalidArgumentException('须为请求信封模板');
         }
-        if (!($input->properties ?? new stdClass()) instanceof stdClass) {
-            throw new InvalidArgumentException("{$path}.properties 须为对象");
+        if (property_exists($template, 'params')) {
+            throw new InvalidArgumentException('参数由接口 input 声明，模板不写 params');
         }
-        $required = $input->required ?? [];
-        if (!is_array($required) || array_filter($required, 'is_string') !== $required) {
-            throw new InvalidArgumentException("{$path}.required 须为字符串列表");
-        }
-    }
-
-    /** 请求信封自身规则由 Envelope 校验，此处检查响应约定、占位符和凭据请求头。 */
-    private function checkEnvelope(stdClass $interface): void
-    {
-        if (!($interface->envelope ?? null) instanceof stdClass) {
-            throw new InvalidArgumentException('须为请求信封');
-        }
-        $envelope = Envelope::fromJson(json_encode($interface->envelope, JSON_THROW_ON_ERROR));
-        if ($envelope->response['mode'] !== 'buffer') {
+        $parsed = EnvelopeTemplate::fromJson(json_encode($template, JSON_THROW_ON_ERROR));
+        if ($parsed->response['mode'] !== 'buffer') {
             throw new InvalidArgumentException('response.mode 须为 buffer');
         }
-        $results = array_column($envelope->response['cases'] ?? [], 'result');
+        $results = array_column($parsed->response['cases'] ?? [], 'result');
         if (!in_array(self::COMPLETE, $results, true)
             || array_diff($results, [self::COMPLETE, self::FAIL, self::UNAUTHORIZED]) !== []) {
             throw new InvalidArgumentException('response.cases 须含 complete 分支，result 只能为 complete、fail、unauthorized');
         }
         $header = $this->credentialHeader();
-        if ($header !== null && isset(array_change_key_case($envelope->request['headers'])[strtolower($header)])) {
+        if ($header !== null && isset(array_change_key_case($parsed->request['headers'] ?? [])[strtolower($header)])) {
             throw new InvalidArgumentException("request.headers 不得声明凭据请求头 {$header}");
         }
-
-        $properties = (array)($interface->input->properties ?? []);
-        $required = $interface->input->required ?? [];
-        $request = $envelope->request;
-        RequestTemplate::bind(['url' => $request['url']], static function (string $ref) use ($required): string {
-            if (!in_array(self::parameter($ref), $required, true)) {
-                throw new InvalidArgumentException("地址引用的 {$ref} 须在 input.required 中声明");
+        $roots = ParamRules::fromArray(['input' => ['required' => true, 'type' => 'package', 'package' => $input->toArray()]], 'input');
+        foreach ($parsed->references as $reference) {
+            if ($reference['segments'][0] !== 'input') {
+                throw new InvalidArgumentException("占位符 {{$reference['ref']}} 的根须为 input");
             }
-            return $ref;
-        }, true);
-        foreach (['query', 'headers', 'body'] as $part) {
-            $whole = $part === 'body' && ($request['body']['type'] ?? null) === 'json';
-            RequestTemplate::bind([$part => $request[$part]], static function (string $ref) use ($properties, $whole): string {
-                if ($ref === 'input' && $whole) {
-                    return $ref;
-                }
-                if (!array_key_exists(self::parameter($ref), $properties)) {
-                    throw new InvalidArgumentException("占位符 {$ref} 引用的参数未在 input.properties 中声明");
-                }
-                return $ref;
-            });
+            EnvelopeTemplate::checkReference($roots, $reference, "占位符 {{$reference['ref']}}");
         }
-    }
-
-    /** 返回引用的顶层参数名。 */
-    private static function parameter(string $ref): string
-    {
-        if (!preg_match('/^input\.([^.]+)(?:\.[^.]+)*$/D', $ref, $matches)) {
-            throw new InvalidArgumentException("占位符 {$ref} 须写为 input.参数名，完整参数 input 只用于 JSON 请求体");
-        }
-        return $matches[1];
+        return $parsed;
     }
 
     /** 检查对象及其允许的字段，未知字段直接报错。 */
