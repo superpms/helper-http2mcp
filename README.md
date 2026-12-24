@@ -17,7 +17,7 @@ composer require superpms/helper-http2mcp
 | `Http2Mcp::fromJson(string $json)` | 解析并校验信封，失败时抛出 `InvalidArgumentException`，信息包含字段位置 |
 | `service()`、`auth()` | 站点信息与鉴权声明 |
 | `credentialHeader()` | 携带凭据的请求头名称，公开站点返回 null |
-| `tools()` | 标准 MCP 工具清单，inputSchema 由 input 字段规则转换 |
+| `tools()` | 标准 MCP 工具清单，inputSchema 由 input 字段规则转换，接口的 read_only 转为 annotations.readOnlyHint |
 | `has(string $name)` | 接口是否存在 |
 | `request(string $name, stdClass $arguments, ?string $credential)` | 按 input 校验参数、绑定模板并写入凭据，返回 `Envelope`，交给 `Client::fromEnvelope()` 执行；参数不符时抛出 `InvalidArgumentException` |
 | `toJson()` | 导出信封 |

@@ -61,7 +61,7 @@ final class Http2Mcp
         $self = new self($document);
         foreach ($document->interfaces as $index => $interface) {
             $path = "interfaces[{$index}]";
-            $interface = self::fields($interface, $path, ['name', 'title', 'description', 'input', 'template']);
+            $interface = self::fields($interface, $path, ['name', 'title', 'description', 'read_only', 'input', 'template']);
             $name = $interface->name ?? null;
             if (!is_string($name) || !preg_match('/^[A-Za-z0-9_-]+$/D', $name)) {
                 throw new InvalidArgumentException("{$path}.name 只能包含字母、数字、下划线、短横线");
@@ -71,6 +71,9 @@ final class Http2Mcp
             }
             self::text($interface, 'title', $path, false);
             self::text($interface, 'description', $path, true);
+            if (property_exists($interface, 'read_only') && !is_bool($interface->read_only)) {
+                throw new InvalidArgumentException("{$path}.read_only 须为布尔值");
+            }
             $self->inputs[$name] = ParamRules::fromArray($interface->input ?? null, "{$path}.input");
             try {
                 $self->templates[$name] = $self->checkTemplate($interface->template ?? null, $self->inputs[$name]);
@@ -109,7 +112,7 @@ final class Http2Mcp
         };
     }
 
-    /** 标准 MCP 工具清单，inputSchema 由参数规则转换。 */
+    /** 标准 MCP 工具清单，inputSchema 由参数规则转换，read_only 转为 annotations.readOnlyHint。 */
     public function tools(): array
     {
         return array_map(fn(stdClass $interface): array => [
@@ -117,6 +120,7 @@ final class Http2Mcp
             ...(isset($interface->title) ? ['title' => $interface->title] : []),
             'description' => $interface->description,
             'inputSchema' => $this->inputs[$interface->name]->toJsonSchema(),
+            ...(isset($interface->read_only) ? ['annotations' => ['readOnlyHint' => $interface->read_only]] : []),
         ], array_values($this->interfaces));
     }
 
