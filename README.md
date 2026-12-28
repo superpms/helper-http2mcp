@@ -14,6 +14,7 @@ composer require superpms/helper-http2mcp
 
 | 接口 | 作用 |
 | --- | --- |
+| `Http2Mcp::build(array $service, array $auth, array $interfaces)` | 从站点声明生成 v1 信封，执行与导入相同的校验。空参数对象可传空数组，JSON 正文的空对象使用 `new stdClass()` |
 | `Http2Mcp::fromJson(string $json)` | 解析并校验信封，失败时抛出 `InvalidArgumentException`，信息包含字段位置 |
 | `service()`、`auth()` | 站点信息与鉴权声明 |
 | `credentialHeader()` | 携带凭据的请求头名称，公开站点返回 null |

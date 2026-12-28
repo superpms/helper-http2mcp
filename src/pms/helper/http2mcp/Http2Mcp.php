@@ -37,6 +37,28 @@ final class Http2Mcp
     {
     }
 
+    /**
+     * 从站点声明构建 v1 信封。保留正文中的 JSON 对象与列表，复用导入时的全部检查。
+     * @param list<array|stdClass> $interfaces
+     */
+    public static function build(array $service, array $auth, array $interfaces): self
+    {
+        if (!array_is_list($interfaces)) {
+            throw new InvalidArgumentException('interfaces 须为列表');
+        }
+        foreach ($interfaces as $i => $interface) {
+            if (is_array($interface) && ($interface['input'] ?? null) === []) {
+                $interfaces[$i]['input'] = new stdClass();
+            }
+        }
+        return self::fromJson(json_encode([
+            'version' => self::VERSION,
+            'service' => (object)$service,
+            'auth' => (object)$auth,
+            'interfaces' => $interfaces,
+        ], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
+    }
+
     /** 解析并校验信封，错误信息包含具体字段。 */
     public static function fromJson(string $json): self
     {
