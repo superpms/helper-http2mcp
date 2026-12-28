@@ -41,7 +41,7 @@ final class Http2Mcp
      * 从站点声明构建 v1 信封。保留正文中的 JSON 对象与列表，复用导入时的全部检查。
      * @param list<array|stdClass> $interfaces
      */
-    public static function build(array $service, array $auth, array $interfaces): self
+    public static function build(array $service, array $auth = ['type' => 'none'], array $interfaces = []): self
     {
         if (!array_is_list($interfaces)) {
             throw new InvalidArgumentException('interfaces 须为列表');
@@ -54,7 +54,7 @@ final class Http2Mcp
         return self::fromJson(json_encode([
             'version' => self::VERSION,
             'service' => (object)$service,
-            'auth' => (object)$auth,
+            'auth' => (object)($auth === [] ? ['type' => 'none'] : $auth),
             'interfaces' => $interfaces,
         ], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
     }
@@ -75,7 +75,10 @@ final class Http2Mcp
         self::text($service, 'title', 'service', true);
         self::text($service, 'description', 'service', false);
         self::text($service, 'instructions', 'service', false);
-        self::checkAuth($document->auth ?? null);
+        if (!property_exists($document, 'auth')) {
+            $document->auth = (object)['type' => 'none'];
+        }
+        self::checkAuth($document->auth);
         if (!is_array($document->interfaces ?? null)) {
             throw new InvalidArgumentException('interfaces 须为列表');
         }
@@ -121,14 +124,21 @@ final class Http2Mcp
     /** 鉴权声明：type 及该方式的字段。 */
     public function auth(): array
     {
-        return (array)$this->document->auth;
+        $auth = (array)$this->document->auth;
+        unset($auth['value']);
+        return $auth;
     }
 
-    /** 携带凭据的请求头名称，公开站点返回 null。 */
+    /** 客户端需提交的请求头名称。公开接口与固定密钥均无需提供。 */
     public function credentialHeader(): ?string
     {
+        return isset($this->document->auth->value) ? null : $this->upstreamHeader();
+    }
+
+    private function upstreamHeader(): ?string
+    {
         return match ($this->document->auth->type) {
-            'oauth2' => 'Authorization',
+            'oauth2' => $this->document->auth->header ?? 'Authorization',
             'apiKey' => $this->document->auth->header,
             'none' => null,
         };
@@ -152,16 +162,17 @@ final class Http2Mcp
     }
 
     /** 按参数规则校验调用参数，绑定模板后写入凭据，返回可直接执行的请求信封。 */
-    public function request(string $name, stdClass $arguments, ?string $credential): Envelope
+    public function request(string $name, stdClass $arguments, ?string $credential = null): Envelope
     {
         $input = (object)$this->inputs[$name]->apply($arguments, 'input');
         $envelope = $this->templates[$name]->bind(
             static fn(array $segments): mixed => EnvelopeTemplate::valueAt($input, array_slice($segments, 1)),
         );
-        $header = $this->credentialHeader();
+        $header = $this->upstreamHeader();
         if ($header === null) {
             return $envelope;
         }
+        $credential = $this->document->auth->value ?? $credential;
         return $envelope->with(['request' => ['headers' => [...$envelope->request['headers'], $header => [$credential]]]]);
     }
 
@@ -176,13 +187,21 @@ final class Http2Mcp
             return;
         }
         if ($type === 'apiKey') {
-            self::fields($auth, 'auth', ['type', 'header']);
-            if (!is_string($auth->header ?? null) || !preg_match('/^[!#$%&\'*+.^_`|~0-9A-Za-z-]+$/D', $auth->header)) {
-                throw new InvalidArgumentException('auth.header 须为有效的请求头名称');
+            self::fields($auth, 'auth', ['type', 'header', 'value']);
+            if (property_exists($auth, 'value') && (!is_string($auth->value) || trim($auth->value) === ''
+                || strpbrk($auth->value, "\r\n\0") !== false)) {
+                throw new InvalidArgumentException('auth.value 须为非空请求头值');
             }
+            self::checkHeader($auth);
             return;
         }
-        self::fields($auth, 'auth', ['type', 'authorization_servers', 'scopes']);
+        self::fields($auth, 'auth', ['type', 'authorization_servers', 'scopes', 'exchange', 'header']);
+        if (property_exists($auth, 'header')) {
+            self::checkHeader($auth);
+        }
+        if (property_exists($auth, 'exchange')) {
+            self::checkExchange($auth->exchange);
+        }
         $servers = $auth->authorization_servers ?? null;
         if (!is_array($servers) || $servers === []
             || array_filter($servers, static fn($url) => !is_string($url) || !preg_match('#^https?://[^/\s]+#i', $url)) !== []) {
@@ -191,6 +210,44 @@ final class Http2Mcp
         $scopes = $auth->scopes ?? [];
         if (!is_array($scopes) || array_filter($scopes, static fn($scope) => !is_string($scope) || $scope === '') !== []) {
             throw new InvalidArgumentException('auth.scopes 须为字符串列表');
+        }
+    }
+
+    private static function checkHeader(stdClass $auth): void
+    {
+        if (!is_string($auth->header ?? null) || !preg_match('/^[!#$%&\'*+.^_`|~0-9A-Za-z-]+$/D', $auth->header)) {
+            throw new InvalidArgumentException('auth.header 须为有效的请求头名称');
+        }
+    }
+
+    /** 与运行时共用 Fetch 的响应声明，换票参数由源站提供。 */
+    private static function checkExchange(mixed $value): void
+    {
+        $exchange = self::fields($value, 'auth.exchange', ['path', 'params', 'response']);
+        $path = $exchange->path ?? null;
+        if (!is_string($path) || !str_starts_with($path, '/') || str_starts_with($path, '//')
+            || strpbrk($path, "?#\\") !== false || preg_match('/\s/u', $path)) {
+            throw new InvalidArgumentException('auth.exchange.path 须使用源站路径');
+        }
+        $params = $exchange->params ?? null;
+        if (!$params instanceof stdClass || property_exists($params, 'tool') || property_exists($params, 'resource')) {
+            throw new InvalidArgumentException('auth.exchange.params 须为对象且不能包含 tool 和 resource');
+        }
+        $response = $exchange->response ?? null;
+        Envelope::fromJson(json_encode([
+            'request' => ['method' => 'POST', 'url' => 'http://example.invalid/', 'timeout' => 10],
+            'response' => $response,
+        ], JSON_THROW_ON_ERROR));
+        $complete = false;
+        foreach ($response->cases ?? [] as $case) {
+            if ($case->result === self::COMPLETE && is_string($case->output->grant ?? null)) {
+                $complete = true;
+            } elseif (!in_array($case->result, [self::UNAUTHORIZED, 'forbidden', 'insufficient_scope', self::FAIL], true)) {
+                throw new InvalidArgumentException('auth.exchange.response 换票分支无效');
+            }
+        }
+        if (!$complete || $response->mode !== 'buffer' || $response->format !== 'json') {
+            throw new InvalidArgumentException('auth.exchange.response 须声明 JSON 换票结果及 complete.output.grant');
         }
     }
 
@@ -215,7 +272,7 @@ final class Http2Mcp
             || array_diff($results, [self::COMPLETE, self::FAIL, self::UNAUTHORIZED]) !== []) {
             throw new InvalidArgumentException('response.cases 须含 complete 分支，result 只能为 complete、fail、unauthorized');
         }
-        $header = $this->credentialHeader();
+        $header = $this->upstreamHeader();
         if ($header !== null && isset(array_change_key_case($parsed->request['headers'] ?? [])[strtolower($header)])) {
             throw new InvalidArgumentException("request.headers 不得声明凭据请求头 {$header}");
         }
