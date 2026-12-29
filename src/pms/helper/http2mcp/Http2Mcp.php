@@ -281,6 +281,9 @@ final class Http2Mcp
             if ($reference['segments'][0] !== 'input') {
                 throw new InvalidArgumentException("占位符 {{$reference['ref']}} 的根须为 input");
             }
+            if ($reference['ref'] === 'input' && $reference['position'] !== EnvelopeTemplate::POSITION_JSON) {
+                throw new InvalidArgumentException('完整 input 只能用于 JSON 值');
+            }
             EnvelopeTemplate::checkReference($roots, $reference, "占位符 {{$reference['ref']}}");
         }
         return $parsed;
